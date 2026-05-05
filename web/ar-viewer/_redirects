@@ -1,0 +1,4 @@
+# Деплой: корень сайта = содержимое web/ar-viewer. Ссылки с путём репозитория давали 404 на Netlify.
+/web/ar-viewer / 301
+/web/ar-viewer/ / 301
+/web/ar-viewer/* /:splat 301

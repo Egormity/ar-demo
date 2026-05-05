@@ -1,0 +1,5 @@
+# Деплой из корня репозитория: Base directory в Netlify = пусто (не web/ar-viewer).
+# Команда относится к /opt/build/repo — только "node scripts/..." или "node ./scripts/...", без ../../
+[build]
+  publish = "web/ar-viewer"
+  command = "node ./scripts/netlify-build.mjs"

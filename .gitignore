@@ -1,0 +1,9 @@
+.env
+.env.local
+mobile/.env
+mobile/.env.local
+node_modules/
+web/ar-viewer/node_modules/
+.expo/
+dist/
+*.log

@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <meta
+      http-equiv="Permissions-Policy"
+      content="camera=(self), microphone=(self)"
+    />
+    <title>AR Viewer</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <!-- Локальные скрипты (без CDN) — работает при блокировке jsdelivr -->
+    <script src="./vendor/es-module-shims.js"></script>
+    <script src="./supabase-config.js"></script>
+    <!-- MindAR запрашивает facingMode: environment; на части Android это даёт NotFoundError — пробуем любую камеру -->
+    <script>
+      (function () {
+        if (
+          typeof navigator === "undefined" ||
+          !navigator.mediaDevices ||
+          !navigator.mediaDevices.getUserMedia
+        )
+          return;
+        var orig = navigator.mediaDevices.getUserMedia.bind(
+          navigator.mediaDevices
+        );
+        navigator.mediaDevices.getUserMedia = function (constraints) {
+          return orig(constraints).catch(function (err) {
+            if (!constraints || !constraints.video) return Promise.reject(err);
+            var n = err && err.name;
+            if (n === "NotFoundError" || n === "OverconstrainedError") {
+              return orig({
+                audio: !!constraints.audio,
+                video: true,
+              });
+            }
+            return Promise.reject(err);
+          });
+        };
+      })();
+    </script>
+    <script>
+      window.addEventListener("error", function (e) {
+        var el = document.getElementById("err");
+        if (el && e && e.message) el.textContent = "Ошибка JS: " + e.message;
+      });
+      window.addEventListener("unhandledrejection", function (e) {
+        var el = document.getElementById("err");
+        if (!el || e.reason == null) return;
+        var r = e.reason;
+        var msg =
+          r && typeof r === "object" && "message" in r && r.message
+            ? r.message
+            : String(r);
+        el.textContent = "Ошибка (асинхронно): " + msg;
+      });
+    </script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "./vendor/three.module.js",
+          "three/addons/renderers/CSS3DRenderer.js": "./vendor/CSS3DRenderer.js"
+        }
+      }
+    </script>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #1a1a1a;
+        font-family: system-ui, sans-serif;
+      }
+      #err {
+        color: #ff6b6b;
+        padding: 16px;
+        max-width: 100%;
+        box-sizing: border-box;
+        font-size: 14px;
+        z-index: 10;
+        position: relative;
+      }
+      #status {
+        color: #fff;
+        padding: 12px 16px;
+        margin: 0;
+        font-size: 15px;
+        line-height: 1.4;
+        z-index: 10;
+        position: relative;
+      }
+      #container {
+        width: 100vw;
+        height: 100vh;
+        position: relative;
+      }
+      /* Подстраховка: часть браузеров рисует canvas непрозрачным поверх video */
+      #container canvas {
+        background: transparent !important;
+      }
+      #debug {
+        display: none;
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        z-index: 10000;
+        margin: 0;
+        padding: 8px 10px;
+        font-size: 11px;
+        line-height: 1.35;
+        color: #0f0;
+        background: rgba(0, 0, 0, 0.85);
+        white-space: pre-wrap;
+        word-break: break-all;
+        pointer-events: none;
+        max-height: 38vh;
+        overflow: auto;
+      }
+      #debug.show {
+        display: block;
+      }
+      #soundBtn {
+        display: none;
+        position: fixed;
+        bottom: max(16px, env(safe-area-inset-bottom));
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 9999;
+        padding: 12px 20px;
+        font-size: 15px;
+        font-weight: 600;
+        color: #fff;
+        background: #2563eb;
+        border: none;
+        border-radius: 10px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        cursor: pointer;
+      }
+      #soundBtn:active {
+        opacity: 0.9;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="err"></div>
+    <p id="status">Шаг 0: загрузка скриптов…</p>
+    <div id="container" style="display: none"></div>
+    <pre id="debug" aria-hidden="true"></pre>
+    <button id="soundBtn" type="button">Включить звук</button>
+    <script type="module">
+      import * as THREE from "three";
+      import { MindARThree } from "./vendor/mindar-image-three.prod.js";
+
+      const errEl = document.getElementById("err");
+      const container = document.getElementById("container");
+      const statusEl = document.getElementById("status");
+      const soundBtn = document.getElementById("soundBtn");
+
+      function setStatus(t) {
+        if (statusEl) statusEl.textContent = t;
+      }
+
+      function showError(msg) {
+        if (statusEl) statusEl.style.display = "none";
+        errEl.textContent = msg;
+        container.style.display = "none";
+      }
+
+      function errorText(e) {
+        if (e == null) return "Неизвестная ошибка";
+        if (typeof e === "string") return e;
+        if (typeof e === "object" && "message" in e && e.message != null)
+          return String(e.message);
+        return String(e);
+      }
+
+      function userFacingMessage(e) {
+        var name = e && typeof e === "object" && "name" in e ? e.name : "";
+        if (name === "NotFoundError")
+          return "Камера не найдена. Откройте страницу на телефоне с камерой или подключите веб-камеру.";
+        if (name === "NotAllowedError" || name === "PermissionDeniedError")
+          return "Нет доступа к камере — разрешите её в настройках сайта в браузере.";
+        if (name === "NotReadableError" || name === "AbortError")
+          return "Камера занята другим приложением или недоступна. Закройте другие приложения с камерой и обновите страницу.";
+        return errorText(e);
+      }
+
+      const cfg = window.__AR_VIEWER_CONFIG;
+      if (!cfg?.supabaseUrl || !cfg?.supabaseAnonKey) {
+        showError("Нет supabase-config.js — загрузите с ПК вместе с index.html");
+        throw new Error("config");
+      }
+
+      const params = new URLSearchParams(window.location.search);
+      const debugMode = params.get("debug") === "1";
+      const debugEl = document.getElementById("debug");
+      if (debugMode && debugEl) debugEl.classList.add("show");
+
+      const id = params.get("id");
+      if (!id) {
+        showError("В URL нужен параметр ?id=UUID проекта");
+        throw new Error("id");
+      }
+
+      async function loadProject() {
+        setStatus("Шаг 1: загрузка проекта из Supabase…");
+        const url = `${cfg.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(
+          id
+        )}&select=*`;
+        const res = await fetch(url, {
+          headers: {
+            apikey: cfg.supabaseAnonKey,
+            Authorization: `Bearer ${cfg.supabaseAnonKey}`,
+            Accept: "application/json",
+          },
+        });
+        if (!res.ok) {
+          throw new Error(`Проект: ошибка ${res.status}`);
+        }
+        const rows = await res.json();
+        if (!rows?.length) {
+          throw new Error("Проект не найден");
+        }
+        return rows[0];
+      }
+
+      try {
+        const project = await loadProject();
+        const mindUrl = project.mind_file_url;
+        const videoUrl = project.video_url;
+        if (!mindUrl || !videoUrl) {
+          throw new Error("У проекта нет mind_file_url или video_url");
+        }
+
+        errEl.style.display = "none";
+        setStatus("Шаг 2: разрешите камеру — наведите на распечатанный target…");
+        container.style.display = "block";
+
+        const video = document.createElement("video");
+        video.setAttribute("playsinline", "");
+        video.setAttribute("webkit-playsinline", "");
+        video.crossOrigin = "anonymous";
+        video.loop = true;
+        video.playsInline = true;
+        /* Без mute часть браузеров не даёт автостарт; звук включаем при нахождении target / по кнопке */
+        video.muted = true;
+        video.volume = 1;
+        video.src = videoUrl;
+
+        function tryPlayMuted() {
+          video.muted = true;
+          return video.play();
+        }
+
+        function tryPlayWithSound() {
+          video.muted = false;
+          video.volume = 1;
+          return video.play().catch(function () {});
+        }
+
+        if (soundBtn) {
+          soundBtn.addEventListener("click", function () {
+            tryPlayWithSound();
+            soundBtn.style.display = "none";
+          });
+        }
+
+        setStatus("Шаг 3: запуск AR (MindAR)…");
+
+        const mindarThree = new MindARThree({
+          container,
+          imageTargetSrc: mindUrl,
+        });
+
+        const { renderer, scene, camera } = mindarThree;
+        /* MindAR не делает scene.add(camera). Дочерние объекты камеры (фон VideoTexture) иначе не попадают в граф сцены и не рендерятся — чёрный экран при живом video. */
+        scene.add(camera);
+        const anchor = mindarThree.addAnchor(0);
+
+        const texture = new THREE.VideoTexture(video);
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+
+        const material = new THREE.MeshBasicMaterial({
+          map: texture,
+          transparent: true,
+          side: THREE.DoubleSide,
+        });
+        const geometry = new THREE.PlaneGeometry(1, 1);
+        const plane = new THREE.Mesh(geometry, material);
+        anchor.group.add(plane);
+
+        function fitPlaneToVideo() {
+          const w = video.videoWidth;
+          const h = video.videoHeight;
+          if (!w || !h) return;
+          const aspect = w / h;
+          plane.scale.set(aspect, 1, 1);
+        }
+
+        video.addEventListener("loadedmetadata", fitPlaneToVideo);
+
+        anchor.onTargetFound = () => {
+          tryPlayMuted()
+            .then(function () {
+              if (soundBtn) soundBtn.style.display = video.muted ? "block" : "none";
+            })
+            .catch(function (err) {
+              if (debugMode) console.warn("content video muted play", err);
+            });
+          if (statusEl) statusEl.style.display = "none";
+        };
+        anchor.onTargetLost = () => {
+          video.pause();
+          if (soundBtn) soundBtn.style.display = "none";
+        };
+
+        await mindarThree.start();
+
+        await mindarThree.video.play().catch(function () {});
+
+        for (var wait = 0; wait < 40 && !mindarThree.video.videoWidth; wait++) {
+          await new Promise(function (r) {
+            setTimeout(r, 50);
+          });
+        }
+        if (!mindarThree.video.videoWidth) {
+          throw new Error(
+            "Камера не отдаёт кадры (videoWidth=0). Попробуйте перезагрузить страницу."
+          );
+        }
+
+        (function attachWebcamToScene() {
+          var feed = mindarThree.video;
+          var tex = new THREE.VideoTexture(feed);
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          if (THREE.sRGBEncoding !== undefined) tex.encoding = THREE.sRGBEncoding;
+          var mat = new THREE.MeshBasicMaterial({
+            map: tex,
+            depthTest: false,
+            depthWrite: false,
+            toneMapped: false,
+            side: THREE.DoubleSide,
+          });
+          var mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+          mesh.renderOrder = -1000;
+          mesh.frustumCulled = false;
+          var cam = mindarThree.camera;
+          var dist = 100;
+          function syncBg() {
+            var vFov = (cam.fov * Math.PI) / 180;
+            var h = 2 * Math.tan(vFov / 2) * dist;
+            var w = h * cam.aspect;
+            mesh.scale.set(w, h, 1);
+            mesh.position.set(0, 0, -dist);
+          }
+          syncBg();
+          cam.add(mesh);
+          window.addEventListener("resize", syncBg);
+        })();
+
+        renderer.domElement.style.background = "transparent";
+
+        if (statusEl) {
+          statusEl.textContent =
+            "Наведите камеру на изображение-target (как в MIND-TARGET.md)";
+        }
+
+        if (debugMode && debugEl) {
+          var gl = renderer.getContext();
+          var glVendor = gl.getParameter(gl.VENDOR);
+          var glRenderer = gl.getParameter(gl.RENDERER);
+          setInterval(function () {
+            var v = mindarThree.video;
+            debugEl.textContent = [
+              "debug=1",
+              "video: " +
+                v.videoWidth +
+                "×" +
+                v.videoHeight +
+                " readyState=" +
+                v.readyState +
+                " paused=" +
+                v.paused,
+              "gl: " + glVendor + " / " + glRenderer,
+            ].join("\n");
+          }, 500);
+        }
+
+        renderer.setAnimationLoop(() => {
+          renderer.render(scene, camera);
+        });
+      } catch (e) {
+        console.error(e);
+        showError(userFacingMessage(e));
+      }
+    </script>
+  </body>
+</html>

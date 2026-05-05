@@ -1,0 +1,9 @@
+{
+	"name": "ar-viewer",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Статический AR viewer. Папка vendor/ — локальные копии three + mind-ar (без CDN при открытии страницы).",
+	"scripts": {
+		"vendor:fetch": "node ./scripts/fetch-vendor.mjs"
+	}
+}
